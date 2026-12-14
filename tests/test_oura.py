@@ -39,3 +39,16 @@ def test_rejects_non_list_frames(tmp_path):
     import pytest
     with pytest.raises(ValueError):
         oura.ingest(tmp_path, "pixel", {"frames": "nope"})
+
+
+def test_live_hr_validates_and_stores(tmp_path):
+    import time as _t
+    from omi_pipeline import oura as _o
+    now = _t.time()
+    live = [{"t": now - 5, "bpm": 61}, {"t": now, "bpm": 300}, {"t": 5, "bpm": 60}, {"t": now, "bpm": True}, "x"]
+    assert _o.live_hr(live) == [{"t": now - 5, "bpm": 61}]
+    assert _o.live_hr(None) == []
+    out = _o.ingest(tmp_path, "phone", {"frames": [], "ring": "R", "live_hr": live})
+    assert out["live_hr"] == 1
+    line = next((tmp_path / "oura").glob("events-*.jsonl")).read_text()
+    assert '"live_hr"' in line

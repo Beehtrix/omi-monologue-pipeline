@@ -103,3 +103,10 @@ This is the speech OUTPUT path only (see `speak.py`). Nothing here acts on voice
 
 The queue is in-memory and items expire after the TTL, so stale speech never plays late.
 Measured 2026-11-30: Higgs first audio byte arrives in ~0.42-0.72 s, and rendering runs at ~0.6x realtime.
+
+## `POST /v1/oura/events` live HR
+
+Besides `frames` (ring event-log hex), a batch may carry `live_hr: [{"t": <unix s>, "bpm": <int>}]`
+(at most 600; bpm 25-240; anything else is dropped). The phone bridge's **Take reading now** sends
+these from the ring's live HR stream. They land in the jsonl file and in `heart_rate` with
+`ts_estimated = false`, so they show up as `latest_hr_bpm` / `latest_hr_at` in `/v1/oura/summary`.

@@ -108,6 +108,23 @@ def decode_frame(hexstr: str) -> dict | None:
     return ev
 
 
+def live_hr(raw) -> list[dict]:
+    """On-demand live HR samples from the bridge's 'Take reading now' ([{"t": unix_s, "bpm": int}]).
+    The ring's live stream (2f..28) is not an event-log frame, so the phone decodes it and sends
+    wall-clock samples. Invalid entries are dropped; at most 600."""
+    if not isinstance(raw, list):
+        return []
+    out, now = [], time.time()
+    for s in raw[:600]:
+        if not isinstance(s, dict):
+            continue
+        t, bpm = s.get("t"), s.get("bpm")
+        if isinstance(t, (int, float)) and not isinstance(t, bool) and 1_600_000_000 < t < now + 300 \
+                and isinstance(bpm, int) and not isinstance(bpm, bool) and 25 <= bpm <= 240:
+            out.append({"t": float(t), "bpm": bpm})
+    return out
+
+
 def ingest(root: Path, device: str, data: dict) -> dict:
     """Validate + store one sync batch. Returns a summary for the HTTP reply."""
     if not isinstance(data, dict):
@@ -116,6 +133,7 @@ def ingest(root: Path, device: str, data: dict) -> dict:
     if not isinstance(frames, list) or len(frames) > 50000:
         raise ValueError("frames must be a list (<= 50000)")
     ring = str(data.get("ring") or "")[:32]
+    live = live_hr(data.get("live_hr"))
     events, bad = [], 0
     for h in frames:
         ev = decode_frame(str(h)) if isinstance(h, str) else None
@@ -131,6 +149,8 @@ def ingest(root: Path, device: str, data: dict) -> dict:
         "anchor_utc": data.get("anchor_utc"), "anchor_ring_ds": data.get("anchor_ring_ds"),
         "events": events, "malformed": bad,
     }
+    if live:
+        rec["live_hr"] = live
     d = root / "oura"
     d.mkdir(parents=True, exist_ok=True)
     with (d / time.strftime("events-%Y-%m-%d.jsonl", time.localtime(now))).open("a") as fh:
@@ -143,6 +163,8 @@ def ingest(root: Path, device: str, data: dict) -> dict:
              "cursor_to": data.get("cursor_to")}
     (d / "state.json").write_text(json.dumps(state))
     out = {"stored": len(events), "malformed": bad, "by_type": counts}
+    if live:
+        out["live_hr"] = len(live)
     from . import health_db  # Postgres mirror; no-op unless HEALTH_DB_URL/HEALTH_PGHOST set
     db = health_db.store(rec)
     if db is not None:

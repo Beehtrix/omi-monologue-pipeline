@@ -209,6 +209,10 @@ def write_batch(conn, rec: dict) -> dict:
             for table, row in samples(ev, a):
                 cur.execute(_UPSERT[table], {"serial": serial, **row})
                 derived[table] = derived.get(table, 0) + cur.rowcount
+        for s in rec.get("live_hr") or []:  # phone-decoded live stream: real wall clock
+            cur.execute(_UPSERT["heart_rate"], {"serial": serial, "ts": datetime.fromtimestamp(s["t"], timezone.utc),
+                                                "bpm": s["bpm"], "rmssd_ms": None, "ts_estimated": False})
+            derived["heart_rate"] = derived.get("heart_rate", 0) + cur.rowcount
     conn.commit()
     return {"batch_id": batch_id, "new_raw": new_raw, "derived": derived}
 
