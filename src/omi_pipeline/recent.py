@@ -156,12 +156,38 @@ def load(archive: Path, since: float, until: float, device: str | None = None) -
                     "bob_playback": bool(d.get("bob_playback")),
                     "text": (d.get("transcript") or "").strip(), "transcribed_at": f.stat().st_mtime,
                     "music": d.get("music"), "wake_stitch": d.get("wake_stitch"),
-                    "received_at": d.get("received_at"), "eou": bool(d.get("eou")),
+                    "received_at": d.get("received_at"), "eou": bool(d.get("eou")), "turn": bool(d.get("turn")),
                     "wake_stitch_pending": bool(d.get("wake_stitch_pending"))})
     out.sort(key=lambda c: c["start"])
     for c in out:
         c["wake"] = not c["music"] and not c.get("bob_playback") and has_wake(c["text"])
+    phone_wake(out)
     return out
+
+
+def phone_wake(chunks: list[dict]) -> None:
+    """The phone's wake model fired (turn chunks) but STT dropped "Hey Bob" (07:44 2026-12-14:
+    "Pause the Spotify" came out as "Paused by Spotify.", no wake in text -> turn silently lost).
+    The first chunk of a turn run is the pre-roll that ends at the wake word: mark it as a wake
+    at its end unless the run already has a text wake."""
+    if os.environ.get("OMI_PHONE_WAKE", "1").lower() in ("0", "false", "no", "off"):
+        return
+    prev: dict[str, dict] = {}
+    runs: list[list[dict]] = []
+    open_run: dict[str, list[dict]] = {}
+    for c in chunks:
+        p, prev[c["device"]] = prev.get(c["device"]), c
+        if not c.get("turn") or c.get("bob_playback"):
+            open_run.pop(c["device"], None)
+            continue
+        run = open_run.get(c["device"])
+        if run is None or p is None or c["start"] - p["end"] > 15:
+            run = open_run[c["device"]] = []
+            runs.append(run)
+        run.append(c)
+    for run in runs:
+        if not any(x["wake"] for x in run):
+            run[0]["wake"] = run[0]["phone_wake"] = True
 
 
 def near_empty(text: str) -> bool:
@@ -182,9 +208,13 @@ def find_wake(chunks: list[dict], pause: float | None = None) -> dict | None:
         return None
     i = idx[-1]
     c = chunks[i]
-    m = list(WAKE_RE.finditer(c["text"]))[-1]
-    before = [x["text"] for x in chunks[:i] if x["text"] and not x.get("music") and not x.get("bob_playback")] + [c["text"][: m.start()].strip()]
-    q = [c["text"][m.end():].strip()]
+    ms_ = list(WAKE_RE.finditer(c["text"]))
+    if ms_:
+        m_start, m_end = ms_[-1].start(), ms_[-1].end()
+    else:  # phone_wake: wake word at the end of the pre-roll chunk, not in its text
+        m_start = m_end = len(c["text"])
+    before = [x["text"] for x in chunks[:i] if x["text"] and not x.get("music") and not x.get("bob_playback")] + [c["text"][: m_start].strip()]
+    q = [c["text"][m_end:].strip()]
     st = None  # newest stitched (wake chunk..x as one piece) question, wakestitch.py
 
     def stq(x: dict) -> str | None:
@@ -223,9 +253,9 @@ def find_wake(chunks: list[dict], pause: float | None = None) -> dict | None:
     # detected_at at the chunk START, ~9 s before Bob was said; the 10 s wake_max cap then fired at
     # once ("max") and truncated questions. Speech is at most ~OMI_WAKE_CPS chars/s, so the wake
     # phrase can't start earlier than end - (remaining chars / cps).
-    frac = m.start() / max(1, len(c["text"]))
+    frac = m_start / max(1, len(c["text"]))
     cps = float(os.environ.get("OMI_WAKE_CPS", "12"))
-    det = max(c["start"] + frac * (c["end"] - c["start"]), c["end"] - (len(c["text"]) - m.start()) / cps)
+    det = max(c["start"] + frac * (c["end"] - c["start"]), c["end"] - (len(c["text"]) - m_start) / cps)
     det = min(det, c["end"])
     return {"detected_at": round(det, 2), "chunk": c["name"],
             "question": question, "question_complete": ended and bool(question),

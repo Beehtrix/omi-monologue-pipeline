@@ -245,6 +245,8 @@ def transcribe_chunk(audio: Path, args) -> dict:
         from . import recent as _rc
         _rc.note(archive, pending.name, present=False)
     meta.update(audio=str(audio), transcript=raw, received_at=round(received_at, 3))
+    if is_turn:
+        meta["turn"] = True  # phone heard the wake word: recent.find_wake trusts it without text
     eou_f = audio.with_name(audio.name + ".eou")
     if eou_f.exists():
         meta["eou"] = True
