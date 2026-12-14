@@ -364,6 +364,21 @@ def summary_from(conn, now: datetime | None = None) -> dict:
         cur.execute("SELECT percent FROM battery ORDER BY ts DESC LIMIT 1")
         r = cur.fetchone()
         out["battery_percent"] = r[0] if r else None
+        cur.execute("SELECT avg(celsius), max(ts) FROM temperature WHERE ts > %s AND ts <= %s", (since, now))
+        t, tat = cur.fetchone()
+        out["avg_temp_c"] = round(float(t), 2) if t is not None else None
+        out["latest_temp_at"] = tat.isoformat() if tat else None
+        cur.execute("SELECT avg(percent), min(percent) FROM spo2 WHERE ts > %s AND ts <= %s", (since, now))
+        s_avg, s_min = cur.fetchone()
+        out["avg_spo2_percent"] = round(float(s_avg), 1) if s_avg is not None else None
+        out["min_spo2_percent"] = s_min
+        cur.execute("SELECT count(*), avg(met) FROM activity WHERE ts > %s AND ts <= %s", (now - timedelta(hours=24), now))
+        n_act, met = cur.fetchone()
+        out["activity_minutes_24h"] = n_act or 0
+        out["avg_met_24h"] = round(float(met), 2) if met is not None else None
+        cur.execute("SELECT max(ts) FROM oura_event_raw")
+        r = cur.fetchone()
+        out["history_through"] = r[0].isoformat() if r and r[0] else None
         cur.execute("SELECT max(received_at) FROM oura_batch")
         r = cur.fetchone()
         out["last_sync"] = r[0].isoformat() if r and r[0] else None
