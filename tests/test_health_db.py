@@ -1,7 +1,7 @@
 import json
 import os
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -115,3 +115,67 @@ def test_summary_last_night(tmp_path, monkeypatch):
     assert s["sleep_total_min"] == 15
     assert s["resting_hr_bpm"] == 55 and s["latest_hr_bpm"] == 60
     assert s["battery_percent"] == 63 and s["last_sync"]
+
+
+# --- Ring 5 server-side sleep staging (open_oura GBT stager sidecar) -----------------------
+NIGHT = os.path.join(os.path.dirname(__file__), "fixtures", "oura_night_2026-12-14.json.gz")
+STAGER = os.environ.get("OURA_STAGER_BIN") or __import__("shutil").which("oura-stager")
+
+
+def _night():
+    import gzip
+    with gzip.open(NIGHT, "rt") as f:
+        return json.load(f)
+
+
+@pytest.mark.skipif(not STAGER, reason="oura-stager not built (cargo build in oura-stager/)")
+def test_stager_real_night(monkeypatch):
+    """Damon's Ring 5, 2026-12-13 22:38 -> 12-14 06:02 PST: raw 0x72/0x60/0x75 events."""
+    monkeypatch.setenv("OURA_STAGER_BIN", STAGER)
+    d = _night()
+    out = health_db.run_stager(d["events"], *d["bedtime"], scalars=[40, -1, -1])
+    assert "error" not in out
+    assert out["n_acm"] == 878 and out["n_temp"] == 877
+    mins = {health_db.STAGE_PHASE[k]: out["stages"].count(k) / 2 for k in (1, 2, 3, 4)}
+    assert mins == {"deep": 58.5, "light": 228.0, "rem": 69.5, "awake": 87.5}
+    ts = out["timestamps_ms"]
+    assert all(b - a == 30_000 for a, b in zip(ts, ts[1:]))
+    assert d["bedtime"][0] - 30_000 <= ts[0] and ts[-1] <= d["bedtime"][1] + 30_000
+
+
+@pytest.mark.skipif(not STAGER, reason="oura-stager not built")
+def test_stager_rejects_empty_night(monkeypatch):
+    monkeypatch.setenv("OURA_STAGER_BIN", STAGER)
+    d = _night()
+    out = health_db.run_stager([], *d["bedtime"])
+    assert out.get("error")
+
+
+@pytest.mark.skipif(not (PG and STAGER), reason="needs HEALTH_TEST_DB_URL and oura-stager")
+def test_stage_sleep_idempotent_summary(monkeypatch):
+    import psycopg
+    monkeypatch.setenv("HEALTH_DB_URL", PG)
+    monkeypatch.setenv("OURA_STAGER_BIN", STAGER)
+    health_db._ready.clear()
+    health_db._staged.clear()
+    with psycopg.connect(PG) as c:
+        c.execute("DROP TABLE IF EXISTS oura_event_raw, oura_batch, battery, heart_rate, temperature,"
+                  " spo2, activity, sleep_phase, sleep_period CASCADE")
+    conn = health_db._connect()
+    d = _night()
+    s0, e0 = (datetime.fromtimestamp(x / 1000, timezone.utc) for x in d["bedtime"])
+    with conn.cursor() as cur:
+        cur.execute("INSERT INTO sleep_period VALUES ('R', %s, %s, 'bedtime_period', false)", (s0, e0))
+        for i, (tag, ms, body) in enumerate(d["events"]):
+            cur.execute("INSERT INTO oura_event_raw (serial, tag, name, ring_ts_ds, body, ts, ts_estimated)"
+                        " VALUES ('R', %s, '', %s, %s, %s, false)",
+                        (tag, i, bytes.fromhex(body), datetime.fromtimestamp(ms / 1000, timezone.utc)))
+    conn.commit()
+    r1 = health_db.stage_sleep(conn)
+    assert r1["nights"] == 1 and r1["epochs"] == 887 and not r1["errors"]
+    assert health_db.stage_sleep(conn)["skipped"] == 1  # unchanged raw: no re-run
+    assert health_db.stage_sleep(conn, force=True)["epochs"] == 887  # forced re-run replaces, no dupes
+    s = health_db.summary_from(conn, now=e0 + timedelta(hours=2))
+    conn.close()
+    assert s["sleep_minutes"] == {"deep": 58.5, "light": 228.0, "rem": 69.5, "awake": 87.5}
+    assert s["sleep_total_min"] == 356.0 and s["sleep_source"] == "sleep_phase"
