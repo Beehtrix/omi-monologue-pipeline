@@ -55,6 +55,7 @@ CONFIRM_LINES = [
 _lock = threading.Lock()
 _done: dict[str, float] = {}       # wake key -> handled at
 _acked: dict[str, float] = {}      # wake key -> early digging ack spoken at (one per wake)
+_inflight: dict[str, dict] = {}    # device -> dispatched turn still inside its grace window (#97)
 _ACK_RE = re.compile(r"^(?:yep|yup|yes|yeah|yea|ya|ok|okay|k|cool|nice|great|good|perfect|sure|right|"
                      r"alright|all right|thanks|thank you|thank you bob|thanks bob|cheers|got it|"
                      r"gotcha|awesome|sweet|nope|no|nah|mhm|uh huh|ok thanks|okay thanks|"
@@ -277,7 +278,7 @@ def handle(device: str, wake: dict, be=None) -> dict:
     hold = _f("OMI_DICTATION_HOLD_S", "0.5")  # let a racing Telegram copy of this speech land first
     if lk and hold > 0:
         time.sleep(hold)
-    if _dictated(device, lk, rec, "before-action"):
+    if _dictated(device, lk, rec, "before-action") or _graced(wake, rec):
         return rec
     rec["mode"] = mode.current()
     turns.annotate(device, {"mode": rec["mode"]})
@@ -510,11 +511,12 @@ def endpoint_reason(w: dict, chunks: list[dict], now: float) -> str | None:
     newest = max(recent_cs, key=lambda c: c["end"], default=None)
     if newest is None:
         return None
-    if newest.get("eou") and not w.get("unfinished"):
+    shape_ = question_shape(w)
+    if newest.get("eou") and not w.get("unfinished") and not dangling(str(w.get("question") or "")):
         return "eou"  # phone VAD saw the speech end (omi-phone-bridge end_of_utterance)
     arrived = max(newest.get("transcribed_at") or newest["end"], newest["end"])
     lag = max(0.0, arrived - newest["end"])
-    if now - w["detected_at"] >= cap + lag + _f("OMI_WAKE_QUIET_S", "2"):
+    if now - w["detected_at"] >= cap + lag + _f("OMI_WAKE_QUIET_S", "1.2"):
         return "max"
     if w.get("_pending"):
         return None  # a newer chunk is mid-transcription: not quiet yet
@@ -522,8 +524,66 @@ def endpoint_reason(w: dict, chunks: list[dict], now: float) -> str | None:
         # quiet timer from when the newest audio *arrived*, not when its ASR finished: the ASR time
         # no longer adds to the wait (a later chunk still in ASR is covered by _pending above)
         arrived = max(float(newest["received_at"]), newest["end"])
-    wait = _f("OMI_WAKE_UNFINISHED_S", "4") if w.get("unfinished") else _f("OMI_WAKE_QUIET_S", "2")
-    return "silence" if now - arrived > wait else None
+    return "silence" if now - arrived > endpoint_wait(shape_) else None
+
+
+def question_shape(w: dict) -> str:
+    """#97: 'unfinished' (no closing . ? !, trailing '...' or a dangling last word like 'turn off
+    the'), 'complete' (ends ? / !, or '.' after 3+ words that aren't a fragment) or 'open' (a
+    short '.'-ended bit like "Okay so." that may well continue)."""
+    q = str(w.get("question") or "")
+    t = q.strip().rstrip("\"')\u201d\u2019 ")
+    if w.get("unfinished") or recent.unfinished(t) or dangling(t):
+        return "unfinished"
+    if t.endswith(("?", "!")) or (len(t.split()) >= 3 and not fragment(t)):
+        return "complete"
+    return "open"
+
+
+def endpoint_wait(shape_: str) -> float:
+    """Quiet time before ending the turn (#97, env-tunable): complete sentence OMI_WAKE_COMPLETE_S
+    (0.5 s), open OMI_WAKE_QUIET_S (1.2 s), unfinished-looking OMI_WAKE_UNFINISHED_S (3 s)."""
+    if shape_ == "complete":
+        return _f("OMI_WAKE_COMPLETE_S", "0.5")
+    if shape_ == "unfinished":
+        return _f("OMI_WAKE_UNFINISHED_S", "3")
+    return _f("OMI_WAKE_QUIET_S", "1.2")
+
+
+def _grace_merge(device: str, k: str, w: dict, now: float) -> str | None:
+    """Grace window (#97): the fast endpoint (0.5 s after a complete sentence) can cut off a
+    follow-on ("Bob, what's the weather. ... In Seattle?"). If the same wake's question grew within
+    OMI_WAKE_GRACE_S (1.5 s) of dispatch and the turn has not committed (no action, agent call or
+    answer yet), cancel it and return a new key so the merged question runs as the same turn."""
+    g = _inflight.get(device)
+    if not g or g["base"] != (w.get("_key") or _key(device, w)) or g["ctl"]["committed"]:
+        return None
+    if now - g["at"] > _f("OMI_WAKE_GRACE_S", "1.5"):
+        return None
+    q = str(w.get("question") or "")
+    if len(q.strip()) <= len(g["q"].strip()) or recent.near_empty(q[len(g["q"]):]):
+        return None
+    with _lock:
+        if g["ctl"]["committed"]:
+            return None
+        g["ctl"]["cancel"].set()
+    g["n"] = g.get("n", 0) + 1
+    _stats["grace_merged"] = _stats.get("grace_merged", 0) + 1
+    return f"{g['base']}:g{g['n']}"
+
+
+def _graced(wake: dict, rec: dict) -> bool:
+    """Commit point for the grace window: True (drop this run) if a merged re-run replaced it."""
+    ctl = wake.get("_grace")
+    if not ctl:
+        return False
+    with _lock:
+        merged = ctl["cancel"].is_set()
+        ctl["committed"] = ctl["committed"] or not merged
+    if merged:
+        rec.update(kind="merged")
+        _log(rec)  # takes _lock itself
+    return merged
 
 
 def ready(w: dict, chunks: list[dict], now: float) -> bool:
@@ -624,6 +684,9 @@ def check(archive: Path, device: str | None = None, now: float | None = None, be
         if not w:
             continue
         k = w.get("_key") or _key(d, w)
+        gk = _grace_merge(d, k, w, now)
+        if gk:
+            k = gk  # follow-on speech inside the grace window: re-run the turn with the merged question
         from . import outreach
         if w.get("followup") and outreach.owns(w["followup"].get("parent_turn_id")):
             # Damon answering a question Bob raised (voice outreach): wait for the full answer (no
@@ -687,7 +750,10 @@ def check(archive: Path, device: str | None = None, now: float | None = None, be
                 if w.get("followup"):
                     followup.close(d, "ledger-" + why)
                 continue
-            w = {**w, "_lkey": k}
+            w = {**w, "_lkey": k, "_grace": {"cancel": threading.Event(), "committed": False}}
+            _inflight[d] = {"k": k, "base": w.get("_key") or _key(d, w), "q": str(w.get("question") or ""),
+                            "at": now, "ctl": w["_grace"], "n": _inflight.get(d, {}).get("n", 0)
+                            if gk else 0}
             if w.get("followup"):
                 followup.accepted(d, w["followup"])
             for old in [x for x, t in _done.items() if now - t > 3600]:

@@ -42,7 +42,8 @@ PHONE = ("wake_phone", "speech_end_est", "chunk_sent")  # phone clock: shown, no
 SIDE = ("ack_queued",)  # parallel branch: not a delta anchor
 BUCKETS = (0.25, 0.5, 1, 1.5, 2, 3, 4, 5, 7.5, 10, 15, 20, 30, 60)
 ACK_SOURCES = ("voice-ack", "voice-confirm")
-TIMER_ENV = (("OMI_WAKE_QUIET_S", "2"), ("OMI_WAKE_ACK_QUIET_S", "1.5"), ("OMI_WAKE_UNFINISHED_S", "4"),
+TIMER_ENV = (("OMI_WAKE_QUIET_S", "1.2"), ("OMI_WAKE_ACK_QUIET_S", "1.5"), ("OMI_WAKE_UNFINISHED_S", "3"),
+             ("OMI_WAKE_COMPLETE_S", "0.5"), ("OMI_WAKE_GRACE_S", "1.5"),
              ("OMI_WAKE_MAX_S", "10"), ("OMI_WATCH_SETTLE_S", "1"), ("OMI_WATCH_RESCAN_S", "0.25"),
              ("OMI_ANSWER_ACK_S", "1.5"))
 PATHS = {"media": "fast-media", "ha": "fast-ha", "ha_done": "fast-ha", "confirmation": "confirmation", "suppressed": "suppressed",

@@ -35,7 +35,7 @@ def test_media_turn_record_and_histograms(tel):
     assert t["chunk_recv"] == 1796079985000 and t["speech_end_est"] == 1796079984800  # last chunk WITH text
     assert t["wake_phone"] == 1796079984000 and "tts_first_byte" in t
     assert r["from_recv_ms"]["action_done"] == 3400 and r["d_ms"]["endpoint"] == 2500
-    assert r["timers"]["wake_quiet_s"] == 2.0 and "watch_settle_s" in r["timers"]
+    assert r["timers"]["wake_quiet_s"] == 1.2 and "watch_settle_s" in r["timers"]
     out = "\n".join(turns.render())
     assert 'omi_voice_turn_seconds_bucket{until="action_done",le="4"} 1' in out
     assert 'omi_voice_stage_seconds_count{stage="endpoint"} 1' in out

@@ -14,6 +14,7 @@ def _legacy_10s_chunk_timers(monkeypatch):
     monkeypatch.setenv("OMI_WAKE_UNFINISHED_S", "14")
     monkeypatch.setenv("OMI_WAKE_MAX_S", "30")
     monkeypatch.setenv("OMI_WAKE_QUIET_S", "4")
+    monkeypatch.setenv("OMI_WAKE_COMPLETE_S", "4")  # pre-#97 single quiet timer
 
 
 def ch(i, text, lag=LAG, **kw):
