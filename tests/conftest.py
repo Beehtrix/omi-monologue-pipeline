@@ -25,3 +25,14 @@ import os as _os
 _os.environ.setdefault("OMI_TTS_CACHE", "0")
 _os.environ.setdefault("OMI_TTS_PREWARM", "0")
 _os.environ.setdefault("OMI_WHISPER_VOCAB_AUTO", "0")
+
+
+@pytest.fixture(autouse=True)
+def _reset_turn_lane():
+    """Priority lane state is module-global (#96); don't let one test's turn hold another's scan."""
+    import omi_pipeline.watcher as W
+    W._take_turns()
+    W._last_turn = float("-inf")
+    yield
+    W._take_turns()
+    W._last_turn = float("-inf")

@@ -26,6 +26,35 @@ from dataclasses import dataclass, field
 from pathlib import Path
 TURN_SUFFIX = ".turn"  # wake-turn sidecar written by ingest.store (same constant there)
 
+# Priority lane (#96): ingest.store calls note_turn() for every wake-turn/eou chunk. The scan loop
+# drains this queue before EVERY ambient file (not only at scan start: a 06:58 turn waited 294 s
+# behind a ~940-file backlog), and holds ambient work while a voice turn is active.
+_turn_lock = threading.Lock()
+_turn_queue: list[str] = []
+_turn_event = threading.Event()
+_last_turn = float("-inf")  # time.monotonic() of the newest turn chunk
+
+
+def note_turn(name: str) -> None:
+    global _last_turn
+    with _turn_lock:
+        _turn_queue.append(name)
+        _last_turn = time.monotonic()
+    _turn_event.set()
+
+
+def turn_active() -> bool:
+    """A voice turn is in progress: a turn chunk landed in the last OMI_TURN_ACTIVE_S (4 s)."""
+    return time.monotonic() - _last_turn < float(os.environ.get("OMI_TURN_ACTIVE_S", "4"))
+
+
+def _take_turns() -> list[str]:
+    with _turn_lock:
+        out = list(dict.fromkeys(_turn_queue))
+        _turn_queue.clear()
+        _turn_event.clear()
+    return out
+
 AUDIO_EXT = {".m4a", ".mp3", ".wav", ".opus", ".ogg", ".webm", ".flac"}
 STATE_NAME = ".omi-state.json"
 STATE_LOCK = threading.Lock()  # watcher scan and the background tick (retention) both rewrite the state
@@ -77,6 +106,7 @@ class Watcher:
     atomic: bool = False   # writer renames complete files into place (ingest): first sight is final
     state: dict = field(default_factory=dict)
     _seen: dict = field(default_factory=dict)
+    _turn_names: set = field(default_factory=set)
 
     def __post_init__(self):
         self.folder = Path(self.folder)
@@ -129,6 +159,7 @@ class Watcher:
         # Wake-turn chunks (ingest wrote <audio>.turn: wake_ms/eou upload) go first: serial STT
         # queued them behind ambient 10 s chunks (+15-25 s voice latency, 2026-12-09). Ambient
         # chunks still follow in name order on the same scan.
+        self._turn_names = turn
         return [self.folder / n for n in sorted(names, key=lambda n: (n not in turn, n))]
 
     def ready(self, f: Path) -> bool:
@@ -160,35 +191,67 @@ class Watcher:
         return self.now() - s.get("last", 0) >= self.backoff * s.get("attempts", 1)
 
     def scan(self) -> list[str]:
-        processed = []
-        for f in self.candidates():
-            if f.name in self.state and self.state[f.name].get("status") in DONE:
+        processed: list[str] = []
+        cands = self.candidates()
+        turn_names = set()
+        for f in cands:
+            if f.name in self._turn_names:
+                turn_names.add(f.name)
+        for f in cands:
+            if f.name not in turn_names:
+                # ambient file: voice turn chunks that arrived meanwhile go first (#96)
+                self._priority(processed)
+            if f.name in processed:
                 continue
-            if not self.due(f.name) or not self.ready(f):
-                continue
-            s = self.state.get(f.name, {"attempts": 0})
-            s.update(last=self.now(), size=f.stat().st_size)
-            try:
-                r = self.handler(f)
-                s.update(status=r.get("status", "unknown"), wiki=r.get("wiki_url") or r.get("wiki_path"))
-                s.pop("error", None)
-                log(f"{f.name}: {s['status']}")
-                _count("omi_segments_transcribed_total")
-                if s["status"] == "published":
-                    _count("omi_segments_published_total")
-            except Exception as e:  # keep watching
-                if is_transient(e):
-                    s.update(status="deferred", error=str(e)[:500], deferrals=s.get("deferrals", 0) + 1)
-                    _count("omi_segments_deferred_total")
-                    log(f"{f.name} deferred (transient: {e}); retry in {self.defer:.0f}s")
-                else:
-                    s.update(status="failed", error=str(e)[:500], attempts=s.get("attempts", 0) + 1)
-                    _count("omi_segments_failed_total")
-                    log(f"{f.name} failed (attempt {s['attempts']}/{self.max_attempts}): {e}")
-            self.state[f.name] = s
-            self.save()
-            processed.append(f.name)
+            self._process(f, processed)
+        self._priority(processed)
         return processed
+
+    def _priority(self, processed: list[str]) -> None:
+        """Run queued turn chunks now; while a voice turn is active, hold ambient work (bounded by
+        OMI_TURN_PAUSE_MAX_S, 15 s) so its STT never waits behind a 2.7 s ambient file."""
+        deadline = None
+        while True:
+            for n in _take_turns():
+                f = self.folder / n
+                if n not in processed and f.exists():
+                    self._process(f, processed)
+            if not turn_active():
+                return
+            now = time.monotonic()
+            if deadline is None:
+                deadline = now + float(os.environ.get("OMI_TURN_PAUSE_MAX_S", "15"))
+            if now >= deadline:
+                return
+            _turn_event.wait(min(0.25, deadline - now))
+
+    def _process(self, f: Path, processed: list[str]) -> None:
+        if f.name in self.state and self.state[f.name].get("status") in DONE:
+            return
+        if not f.exists() or not self.due(f.name) or not self.ready(f):
+            return
+        s = self.state.get(f.name, {"attempts": 0})
+        s.update(last=self.now(), size=f.stat().st_size)
+        try:
+            r = self.handler(f)
+            s.update(status=r.get("status", "unknown"), wiki=r.get("wiki_url") or r.get("wiki_path"))
+            s.pop("error", None)
+            log(f"{f.name}: {s['status']}")
+            _count("omi_segments_transcribed_total")
+            if s["status"] == "published":
+                _count("omi_segments_published_total")
+        except Exception as e:  # keep watching
+            if is_transient(e):
+                s.update(status="deferred", error=str(e)[:500], deferrals=s.get("deferrals", 0) + 1)
+                _count("omi_segments_deferred_total")
+                log(f"{f.name} deferred (transient: {e}); retry in {self.defer:.0f}s")
+            else:
+                s.update(status="failed", error=str(e)[:500], attempts=s.get("attempts", 0) + 1)
+                _count("omi_segments_failed_total")
+                log(f"{f.name} failed (attempt {s['attempts']}/{self.max_attempts}): {e}")
+        self.state[f.name] = s
+        self.save()
+        processed.append(f.name)
 
     def run(self, interval: float = 30, once: bool = False) -> None:
         wake = threading.Event()
