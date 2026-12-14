@@ -87,7 +87,7 @@ def test_roundtrip_idempotent_and_backfill(tmp_path, monkeypatch):
     health_db._ready.clear()
     with psycopg.connect(PG) as c:
         c.execute("DROP TABLE IF EXISTS oura_event_raw, oura_batch, battery, heart_rate, temperature,"
-                  " spo2, activity, sleep_phase CASCADE")
+                  " spo2, activity, sleep_phase, sleep_period CASCADE")
     out = oura.ingest(tmp_path, "pixel", batch(anchor_utc=time.time(), anchor_ring_ds=1200))
     assert out["db"]["new_raw"] == 3
     assert out["db"]["derived"] == {"heart_rate": 2, "sleep_phase": 4}
@@ -108,7 +108,7 @@ def test_summary_last_night(tmp_path, monkeypatch):
     health_db._ready.clear()
     with psycopg.connect(PG) as c:
         c.execute("DROP TABLE IF EXISTS oura_event_raw, oura_batch, battery, heart_rate, temperature,"
-                  " spo2, activity, sleep_phase CASCADE")
+                  " spo2, activity, sleep_phase, sleep_period CASCADE")
     oura.ingest(tmp_path, "pixel", batch(anchor_utc=time.time(), anchor_ring_ds=1200))
     s = health_db.summary()
     assert s["sleep_minutes"] == {"deep": 5, "light": 5, "rem": 5, "awake": 5}

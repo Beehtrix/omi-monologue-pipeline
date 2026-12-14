@@ -40,6 +40,8 @@ INTERVAL_S = {
     0x4b: ("sleep_phase", 300),    # assumed: 5 min hypnogram epochs
     0x4e: ("sleep_phase", 300),    # assumed
     0x5a: ("sleep_phase", 300),    # assumed
+    0x8b: ("spo2_r", 0),           # Ring 5: one row per event (mean of its ~4 samples) at event time
+    0x76: ("bedtime", 0),          # Ring 5: sleep window, start/end are ring timestamps in the body
 }
 
 SCHEMA = """
@@ -88,6 +90,9 @@ CREATE TABLE IF NOT EXISTS activity (
 CREATE TABLE IF NOT EXISTS sleep_phase (
   serial text NOT NULL, ts timestamptz NOT NULL, phase text NOT NULL,
   ts_estimated boolean NOT NULL, PRIMARY KEY (serial, ts));
+CREATE TABLE IF NOT EXISTS sleep_period (
+  serial text NOT NULL, start_ts timestamptz NOT NULL, end_ts timestamptz NOT NULL,
+  source text NOT NULL, ts_estimated boolean NOT NULL, PRIMARY KEY (serial, start_ts, source));
 """
 
 _ready: dict[str, bool] = {}
@@ -151,6 +156,14 @@ def samples(ev: dict, a: tuple[float, int, bool]):
         for i, p in enumerate(v):
             if 50 <= p <= 100:
                 yield "spo2", {"ts": at(i, len(v)), "percent": p, "ts_estimated": est}
+    elif kind == "spo2_r":
+        p = d.get("spo2_percent")
+        if p is not None:
+            yield "spo2", {"ts": end, "percent": int(round(p)), "ts_estimated": est}
+    elif kind == "bedtime":
+        yield "sleep_period", {"start_ts": wall(d["bedtime_start_ds"], a[0], a[1]),
+                               "end_ts": wall(d["bedtime_end_ds"], a[0], a[1]),
+                               "source": "bedtime_period", "ts_estimated": est}
     elif kind == "activity":
         m = d.get("met") or []
         for i, x in enumerate(m):
@@ -172,7 +185,40 @@ _UPSERT = {
                 "(%(serial)s, %(ts)s, %(state)s, %(met)s, %(ts_estimated)s) ON CONFLICT DO NOTHING",
     "sleep_phase": "INSERT INTO sleep_phase (serial, ts, phase, ts_estimated) VALUES "
                    "(%(serial)s, %(ts)s, %(phase)s, %(ts_estimated)s) ON CONFLICT DO NOTHING",
+    "sleep_period": "INSERT INTO sleep_period (serial, start_ts, end_ts, source, ts_estimated) VALUES "
+                    "(%(serial)s, %(start_ts)s, %(end_ts)s, %(source)s, %(ts_estimated)s) ON CONFLICT DO NOTHING",
 }
+
+ACTIVE_MET = 1.5  # >= 1.5 MET = not sedentary (light activity or more)
+REPROCESS_TAGS = (0x8b, 0x76)  # decoders added after rows were already stored
+
+
+def reprocess_raw(conn, tags=REPROCESS_TAGS, since: datetime | None = None) -> dict:
+    """Re-derive samples from stored oura_event_raw rows (idempotent: ON CONFLICT DO NOTHING).
+    Each row's own ``ts`` anchors it (anchor = (ts, ring_ts_ds)), so no batch file is needed.
+    Rows without a wall time are skipped."""
+    from . import oura
+    derived: dict[str, int] = {}
+    q = ("SELECT serial, tag, name, ring_ts_ds, body, ts, ts_estimated FROM oura_event_raw"
+         " WHERE tag = ANY(%s) AND ts IS NOT NULL")
+    params: list = [list(tags)]
+    if since is not None:
+        q += " AND ts >= %s"
+        params.append(since)
+    with conn.cursor() as cur:
+        cur.execute(q, params)
+        rows = cur.fetchall()
+        for serial, tag, name, ring_ds, body, ts, est in rows:
+            dec = oura.DECODERS.get(tag)
+            d = dec(bytes(body)) if dec else None
+            if d is None:
+                continue
+            ev = {"tag": tag, "name": name, "ring_ts_ds": ring_ds, "decoded": d}
+            for table, row in samples(ev, (ts.timestamp(), ring_ds, bool(est))):
+                cur.execute(_UPSERT[table], {"serial": serial, **row})
+                derived[table] = derived.get(table, 0) + cur.rowcount
+    conn.commit()
+    return {"raw_rows": len(rows), "derived": derived}
 
 
 def write_batch(conn, rec: dict) -> dict:
@@ -329,6 +375,15 @@ def maintain(root: Path, period_s: float = 86400.0, stop=None) -> None:
         log.info("health db backfill: %s", backfill(root))
     except Exception as e:  # noqa: BLE001
         log.warning("health db backfill failed: %s", e)
+    try:
+        conn = _connect()
+        if conn is not None:
+            try:
+                log.info("health db reprocess raw: %s", reprocess_raw(conn))
+            finally:
+                conn.close()
+    except Exception as e:  # noqa: BLE001
+        log.warning("health db reprocess failed: %s", e)
     keep = int(os.environ.get("OURA_RAW_KEEP_DAYS", "90"))
     import threading
     stop = stop or threading.Event()
@@ -354,6 +409,16 @@ def summary_from(conn, now: datetime | None = None) -> dict:
         a, b = cur.fetchone()
         out["sleep_start"] = a.isoformat() if a else None
         out["sleep_end"] = b.isoformat() if b else None
+        out["sleep_source"] = "sleep_phase" if a else None
+        # Ring 5 sends no hypnogram; fall back to the ring's bedtime_period window (time in bed).
+        cur.execute("SELECT start_ts, end_ts FROM sleep_period WHERE end_ts > %s AND end_ts <= %s"
+                    " ORDER BY end_ts DESC LIMIT 1", (since, now + timedelta(hours=1)))
+        bp = cur.fetchone()
+        out["time_in_bed_min"] = round((bp[1] - bp[0]).total_seconds() / 60) if bp else None
+        if not a and bp:
+            out["sleep_start"], out["sleep_end"] = bp[0].isoformat(), bp[1].isoformat()
+            out["sleep_total_min"] = out["time_in_bed_min"]
+            out["sleep_source"] = "bedtime_period"
         cur.execute("SELECT min(bpm), avg(rmssd_ms) FROM heart_rate WHERE ts > %s AND ts <= %s", (since, now))
         lo, hrv = cur.fetchone()
         out["resting_hr_bpm"] = lo
@@ -372,9 +437,11 @@ def summary_from(conn, now: datetime | None = None) -> dict:
         s_avg, s_min = cur.fetchone()
         out["avg_spo2_percent"] = round(float(s_avg), 1) if s_avg is not None else None
         out["min_spo2_percent"] = s_min
-        cur.execute("SELECT count(*), avg(met) FROM activity WHERE ts > %s AND ts <= %s", (now - timedelta(hours=24), now))
-        n_act, met = cur.fetchone()
-        out["activity_minutes_24h"] = n_act or 0
+        cur.execute("SELECT count(*) FILTER (WHERE met >= %s), count(*), avg(met) FROM activity"
+                    " WHERE ts > %s AND ts <= %s", (ACTIVE_MET, now - timedelta(hours=24), now))
+        n_act, n_worn, met = cur.fetchone()
+        out["activity_minutes_24h"] = n_act or 0  # minutes >= 1.5 MET (was: all MET rows)
+        out["worn_minutes_24h"] = n_worn or 0
         out["avg_met_24h"] = round(float(met), 2) if met is not None else None
         cur.execute("SELECT max(ts) FROM oura_event_raw")
         r = cur.fetchone()

@@ -1,4 +1,7 @@
 import json
+from pathlib import Path
+
+import pytest
 
 from omi_pipeline import oura
 
@@ -52,3 +55,31 @@ def test_live_hr_validates_and_stores(tmp_path):
     assert out["live_hr"] == 1
     line = next((tmp_path / "oura").glob("events-*.jsonl")).read_text()
     assert '"live_hr"' in line
+
+
+R5 = json.loads((Path(__file__).parent / "fixtures" / "oura_r5_night_2026-12-14.json").read_text())
+
+
+def test_ring5_spo2_r_pi_real_rows():
+    from omi_pipeline import health_db
+    rows = [r for r in R5 if r["tag"] == 0x8B]
+    assert rows
+    for r in rows:
+        d = oura.DECODERS[0x8B](bytes.fromhex(r["body"]))
+        assert len(d["r"]) == 4 and 90 <= d["spo2_percent"] <= 100
+        out = list(health_db.samples({"tag": 0x8B, "ring_ts_ds": r["ring_ts_ds"], "decoded": d},
+                                     (r["ts"], r["ring_ts_ds"], True)))
+        assert out[0][0] == "spo2" and out[0][1]["ts"].timestamp() == pytest.approx(r["ts"])
+    assert oura.spo2_from_r(0.0) == 100.0 and oura.spo2_from_r(2.0) == 85.0
+
+
+def test_ring5_bedtime_period_real_row():
+    from omi_pipeline import health_db
+    r = next(r for r in R5 if r["tag"] == 0x76)
+    d = oura.DECODERS[0x76](bytes.fromhex(r["body"]))
+    (table, row), = health_db.samples({"tag": 0x76, "ring_ts_ds": r["ring_ts_ds"], "decoded": d},
+                                      (r["ts"], r["ring_ts_ds"], False))
+    assert table == "sleep_period"
+    assert row["start_ts"].isoformat()[:16] == "2026-12-14T06:38"  # 22:38 PST
+    assert row["end_ts"].isoformat()[:16] == "2026-12-14T14:02"    # 06:02 PST
+    assert 440 <= (row["end_ts"] - row["start_ts"]).total_seconds() / 60 <= 450

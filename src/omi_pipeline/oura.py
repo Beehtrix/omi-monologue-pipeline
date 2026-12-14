@@ -78,9 +78,50 @@ def _phases(b: bytes):
     return {"header": b[0], "phases": [_PHASE[(x >> s) & 3] for x in b[1:] for s in (6, 4, 2, 0)]}
 
 
+# SpO2 "simple" calibration SpO2 = a*r^2 + b*r + c, clamped to [85, 100].
+# open_oura docs/spo2-calibration.md ("The formula" table) and tools/run_spo2.py COEFFS:
+# coefficients from the Oura app (com/ouraring/oura/workitem/data/items/d.java).
+# Ring 5 is not in that table; open_oura defaults to gen4/oreo (cooper differs by <1%).
+SPO2_COEFFS = {"gen4": (-13.4, -5.1, 105.2), "cooper": (-12.1, -6.9, 106.3)}
+
+
+def spo2_from_r(r: float, hw: str = "gen4") -> float:
+    a, b, c = SPO2_COEFFS[hw]
+    return min(100.0, max(85.0, a * r * r + b * r + c))
+
+
+def _spo2_r_pi(b: bytes):
+    """spo2_r_pi_event (Ring 5 tag 0x8b). Port of open_oura
+    crates/oura-protocol/src/events.rs decode_spo2_r_pi (~l.466-483): one header byte,
+    then 3-byte samples (R: u16 big-endian / 16384, PI: u8 / 255 * 0.05).
+    Samples with r <= 0 are dropped (open_oura tools/run_spo2.py); open_oura uses no
+    PI threshold (docs/spo2-calibration.md), and on Ring 5 the PI byte is mostly 0xff."""
+    if len(b) < 4 or (len(b) - 1) % 3:
+        return None
+    r, pi = [], []
+    for o in range(1, len(b) - 2, 3):
+        r.append(round(int.from_bytes(b[o:o + 2], "big") / 16384.0, 3))
+        pi.append(round(b[o + 2] / 255.0 * 0.05, 4))
+    good = [x for x in r if x > 0]
+    out = {"r": r, "perfusion_index": pi}
+    if good:
+        out["spo2_percent"] = round(sum(spo2_from_r(x) for x in good) / len(good), 1)
+    return out
+
+
+def _bedtime(b: bytes):
+    """bedtime_period (tag 0x76): two u32 LE ring timestamps (deciseconds), the ring's
+    detected sleep window. open_oura events.rs decode_bedtime_period (~l.615-629)."""
+    if len(b) < 8:
+        return None
+    s, e = int.from_bytes(b[0:4], "little"), int.from_bytes(b[4:8], "little")
+    return {"bedtime_start_ds": s, "bedtime_end_ds": e} if e > s else None
+
+
 DECODERS = {
     0x5d: _hrv, 0x46: _temps, 0x69: _temps, 0x75: _temps, 0x50: _activity,
     0x6f: _spo2, 0x4b: _phases, 0x4e: _phases, 0x5a: _phases,
+    0x8b: _spo2_r_pi, 0x76: _bedtime,
 }
 
 
