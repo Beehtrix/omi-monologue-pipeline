@@ -12,3 +12,24 @@ jobs:
       - run: uv sync
       - run: uv run pytest -q
       - run: uv run omi-pipeline --help
+  stager:
+    # Ring 5 sleep staging sidecar + its real-night tests (incl. Postgres idempotency)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: t
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release --locked
+        working-directory: oura-stager
+      - uses: astral-sh/setup-uv@v6
+      - run: uv sync
+      - run: uv run pytest -q tests/test_health_db.py
+        env:
+          OURA_STAGER_BIN: ${{ github.workspace }}/oura-stager/target/release/oura-stager
+          HEALTH_TEST_DB_URL: postgresql://postgres:t@localhost:5432/postgres

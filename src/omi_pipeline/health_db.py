@@ -90,6 +90,7 @@ CREATE TABLE IF NOT EXISTS activity (
 CREATE TABLE IF NOT EXISTS sleep_phase (
   serial text NOT NULL, ts timestamptz NOT NULL, phase text NOT NULL,
   ts_estimated boolean NOT NULL, PRIMARY KEY (serial, ts));
+ALTER TABLE sleep_phase ADD COLUMN IF NOT EXISTS epoch_s smallint NOT NULL DEFAULT 300;
 CREATE TABLE IF NOT EXISTS sleep_period (
   serial text NOT NULL, start_ts timestamptz NOT NULL, end_ts timestamptz NOT NULL,
   source text NOT NULL, ts_estimated boolean NOT NULL, PRIMARY KEY (serial, start_ts, source));
@@ -221,6 +222,80 @@ def reprocess_raw(conn, tags=REPROCESS_TAGS, since: datetime | None = None) -> d
     return {"raw_rows": len(rows), "derived": derived}
 
 
+# --- Ring 5 sleep staging -----------------------------------------------------------------
+# Ring 5 sends no hypnogram, so stages are computed here from raw events with open_oura's
+# bundled GBT stager (MIT, built into the image as the ``oura-stager`` sidecar, see oura-stager/).
+STAGE_TAGS = (0x72, 0x60, 0x75, 0x76)  # sleep_acm_period, ibi_and_amplitude, sleep_temp, bedtime_period
+STAGE_PHASE = {1: "deep", 2: "light", 3: "rem", 4: "awake"}
+_staged: dict[tuple, int] = {}  # (serial, start, end) -> raw rows used; skip unchanged nights
+
+
+def stager_scalars() -> list[float]:
+    """[age, BMI, sex] for the stager; -1 = unknown (BMI/sex), sex 2 male / 1 female."""
+    def f(name: str, d: float) -> float:
+        try:
+            return float(os.environ.get(name, d))
+        except ValueError:
+            return d
+    return [f("OURA_USER_AGE", 40.0), f("OURA_USER_BMI", -1.0), f("OURA_USER_SEX", -1.0)]
+
+
+def run_stager(events: list, start_ms: int, end_ms: int, scalars: list | None = None) -> dict:
+    """events: [[tag, unix_ms, body_hex], ...] in ring order. Returns the sidecar's JSON."""
+    import json
+    import subprocess
+    exe = os.environ.get("OURA_STAGER_BIN", "oura-stager")
+    payload = json.dumps({"events": events, "bedtime": [start_ms, end_ms], "scalars": scalars or stager_scalars()})
+    p = subprocess.run([exe], input=payload, capture_output=True, text=True, timeout=120)
+    out = json.loads(p.stdout or "{}")
+    if p.returncode != 0 and "error" not in out:
+        out["error"] = (p.stderr or "stager failed").strip()[-300:]
+    return out
+
+
+def stage_sleep(conn, since: datetime | None = None, force: bool = False) -> dict:
+    """Stage every bedtime_period ending after ``since`` and replace its sleep_phase rows
+    (30 s epochs). Idempotent: delete+insert inside the night's window in one transaction."""
+    res: dict = {"nights": 0, "epochs": 0, "skipped": 0, "errors": []}
+    with conn.cursor() as cur:
+        q = "SELECT serial, start_ts, end_ts FROM sleep_period WHERE source = 'bedtime_period'"
+        params: list = []
+        if since is not None:
+            q += " AND end_ts >= %s"
+            params.append(since)
+        cur.execute(q + " ORDER BY end_ts", params)
+        nights = cur.fetchall()
+    for serial, start, end in nights:
+        with conn.cursor() as cur:
+            cur.execute("SELECT tag, (extract(epoch from ts) * 1000)::bigint, body FROM oura_event_raw"
+                        " WHERE serial = %s AND tag = ANY(%s) AND ts IS NOT NULL AND ts >= %s AND ts <= %s"
+                        " ORDER BY ring_ts_ds", (serial, [0x72, 0x60, 0x75], start - timedelta(minutes=5),
+                                                 end + timedelta(minutes=5)))
+            rows = cur.fetchall()
+        key = (serial, start, end)
+        if not force and _staged.get(key) == len(rows):
+            res["skipped"] += 1
+            continue
+        events = [[t, int(ms), bytes(b).hex()] for t, ms, b in rows]
+        out = run_stager(events, int(start.timestamp() * 1000), int(end.timestamp() * 1000))
+        if out.get("error") or not out.get("stages"):
+            res["errors"].append(f"{start.isoformat()}: {out.get('error') or 'no epochs'}")
+            _staged[key] = len(rows)
+            continue
+        with conn.cursor() as cur:
+            cur.execute("DELETE FROM sleep_phase WHERE serial = %s AND ts >= %s AND ts <= %s", (serial, start, end))
+            for ms, st in zip(out["timestamps_ms"], out["stages"]):
+                cur.execute("INSERT INTO sleep_phase (serial, ts, phase, ts_estimated, epoch_s) VALUES"
+                            " (%s,%s,%s,%s,30) ON CONFLICT (serial, ts) DO UPDATE SET phase = EXCLUDED.phase,"
+                            " epoch_s = 30", (serial, datetime.fromtimestamp(ms / 1000, timezone.utc),
+                                              STAGE_PHASE.get(int(st), "awake"), False))
+        conn.commit()
+        _staged[key] = len(rows)
+        res["nights"] += 1
+        res["epochs"] += len(out["stages"])
+    return res
+
+
 def write_batch(conn, rec: dict) -> dict:
     """Insert one batch record (as written to the jsonl landing file). Returns counts."""
     serial = rec.get("ring") or "unknown"
@@ -291,7 +366,14 @@ def store(rec: dict) -> dict | None:
     if conn is None:
         return None
     try:
-        return write_batch(conn, rec)
+        res = write_batch(conn, rec)
+        if res.get("new_raw") and any(e.get("tag") in STAGE_TAGS for e in rec.get("events") or []):
+            try:
+                res["staging"] = stage_sleep(conn, since=datetime.now(timezone.utc) - timedelta(hours=36))
+            except Exception as e:  # noqa: BLE001
+                log.warning("sleep staging failed: %s", e)
+                conn.rollback()
+        return res
     except Exception as e:  # noqa: BLE001
         log.warning("health db write failed: %s", e)
         try:
@@ -384,6 +466,15 @@ def maintain(root: Path, period_s: float = 86400.0, stop=None) -> None:
                 conn.close()
     except Exception as e:  # noqa: BLE001
         log.warning("health db reprocess failed: %s", e)
+    try:
+        conn = _connect()
+        if conn is not None:
+            try:
+                log.info("health db sleep staging: %s", stage_sleep(conn, since=datetime.now(timezone.utc) - timedelta(days=3)))
+            finally:
+                conn.close()
+    except Exception as e:  # noqa: BLE001
+        log.warning("health db sleep staging failed: %s", e)
     keep = int(os.environ.get("OURA_RAW_KEEP_DAYS", "90"))
     import threading
     stop = stop or threading.Event()
@@ -396,14 +487,15 @@ def maintain(root: Path, period_s: float = 86400.0, stop=None) -> None:
 
 def summary_from(conn, now: datetime | None = None) -> dict:
     """Last-night sleep + latest vitals for Home Assistant REST sensors.
-    "Last night" = sleep_phase epochs in the 18 h before ``now`` (5-min epochs, assumed)."""
+    "Last night" = sleep_phase epochs in the 18 h before ``now`` (each row carries its epoch_s:
+    300 for ring hypnograms, 30 for server-side Ring 5 staging)."""
     now = now or datetime.now(timezone.utc)
     since = now - timedelta(hours=18)
     out: dict = {"sleep_minutes": {}, "sleep_total_min": 0}
     with conn.cursor() as cur:
-        cur.execute("SELECT phase, count(*) FROM sleep_phase WHERE ts > %s AND ts <= %s GROUP BY phase", (since, now))
-        for phase, n in cur.fetchall():
-            out["sleep_minutes"][phase] = n * 5
+        cur.execute("SELECT phase, sum(epoch_s) FROM sleep_phase WHERE ts > %s AND ts <= %s GROUP BY phase", (since, now))
+        for phase, secs in cur.fetchall():
+            out["sleep_minutes"][phase] = round(int(secs) / 60, 1)
         out["sleep_total_min"] = sum(v for k, v in out["sleep_minutes"].items() if k != "awake")
         cur.execute("SELECT min(ts), max(ts) FROM sleep_phase WHERE ts > %s AND ts <= %s AND phase <> 'awake'", (since, now))
         a, b = cur.fetchone()

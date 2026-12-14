@@ -1,0 +1,16 @@
+[package]
+name = "oura-stager"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "stdin/stdout sidecar: raw Oura Ring 5 night events -> 30 s sleep stages via open_oura's bundled GBT stager"
+
+[dependencies]
+# open_oura (MIT, Th0rgal/open_oura), pinned. Brings the bundled sleep_stage_gbt.bin model.
+oura-analysis = { git = "https://github.com/Th0rgal/open_oura.git", rev = "ef5d6c3ac1b22e320a096dcfe4480fc10907ef6f" }
+oura-protocol = { git = "https://github.com/Th0rgal/open_oura.git", rev = "ef5d6c3ac1b22e320a096dcfe4480fc10907ef6f" }
+serde_json = "1"
+hex = "0.4"
+
+[profile.release]
+opt-level = 3
