@@ -15,6 +15,12 @@ _SPOTIFY = re.compile(_F + r"(?:what'?s|what is) (?:playing|this song|this track
                       r"|(?:how'?s|how is|what'?s|what is|is) (?:my |the )?spotify(?: doing| playing| on| going)?(?: right now| now)?"
                       r"|what (?:song|track) is (?:this|playing)")
 _IS = re.compile(_F + r"(?:is|are) (?:the |my )?(?P<t>[a-z0-9' ]{2,40}?) (?P<w>on|off|playing|still on|still playing)")
+_HOWS = re.compile(_F + r"(?:how'?s|how is|what'?s|what is) (?:the |my )?(?P<t>[a-z0-9' ]{2,30}?)(?: doing| looking)?")
+_SUN = re.compile(_F + r"(?:what time is |when is |when'?s |what time'?s )(?:the )?(?P<w>sunset|sunrise)(?: today| tonight| tomorrow)?"
+                  r"|(?:what time does|when does) the sun (?P<v>set|rise|come up|go down)(?: today| tonight)?")
+_WX = re.compile(_F + r"(?:what'?s|what is|how'?s|how is) (?:the )?(?:weather|temperature|temp)(?: like| looking)?(?: outside| out there| today| right now| now)*"
+                 r"|(?:how (?:hot|cold|warm) is it)(?: outside| out there| today| right now| now)*"
+                 r"|is it (?:raining|cold|hot)(?: outside| out there)?")
 _DOMAINS = ("media_player.", "light.", "switch.", "fan.")
 
 
@@ -38,6 +44,18 @@ def classify(q: str) -> dict | None:
         if "spotify" in t or t in ("music", "the music", "it", "that", "this"):
             return {"kind": "spotify"}
         return {"kind": "entity", "target": t}
+    m = _SUN.fullmatch(n)
+    if m:
+        w = m.group("w") or ("sunset" if m.group("v") in ("set", "go down") else "sunrise")
+        return {"kind": "sun", "which": w}
+    m = re.fullmatch(r"(?:what time|when)\b[a-z' ]{0,12}\b(sunset|sunrise)(?: today| tonight| tomorrow)?", n)
+    if m:
+        return {"kind": "sun", "which": m.group(1)}
+    if _WX.fullmatch(n):
+        return {"kind": "weather"}
+    m = _HOWS.fullmatch(n)
+    if m and re.search(r"\b(tv|television|receiver|speaker|lights?|lamp|fan)\b", m.group("t")):
+        return {"kind": "entity", "target": m.group("t").strip()}
     return None
 
 
@@ -73,6 +91,10 @@ def answer(cmd: dict, st: list[dict] | None = None) -> str | None:
         if st is None:
             from . import haact
             st = haact.states()
+        if cmd["kind"] == "sun":
+            return _sun(cmd["which"], st)
+        if cmd["kind"] == "weather":
+            return _weather(st)
         s = _pick(cmd["target"], st)
         if not s:
             return None
@@ -87,3 +109,36 @@ def answer(cmd: dict, st: list[dict] | None = None) -> str | None:
         return f"The {name} is {state}."
     except Exception:
         return None
+
+
+def _clock(iso: str) -> str | None:
+    from datetime import datetime
+    try:
+        t = datetime.fromisoformat(iso.replace("Z", "+00:00")).astimezone()
+    except Exception:
+        return None
+    return t.strftime("%-I:%M %p").replace("AM", "a.m.").replace("PM", "p.m.")
+
+
+def _sun(which: str, st: list[dict]) -> str | None:
+    s = next((x for x in st if x.get("entity_id") == "sun.sun"), None)
+    a = (s or {}).get("attributes") or {}
+    c = _clock(str(a.get("next_setting" if which == "sunset" else "next_rising") or ""))
+    return f"Next {which} is at {c}." if c else None
+
+
+def _weather(st: list[dict]) -> str | None:
+    """HA weather.* entity -> 'Cloudy, 48 degrees.' Picks OMI_WEATHER_ENTITY, else weather.home/forecast_home, else the
+    first weather entity. None when unknown (agent answers)."""
+    want = os.environ.get("OMI_WEATHER_ENTITY", "")
+    ws = [x for x in st if x.get("entity_id", "").startswith("weather.") and x.get("state") not in ("unavailable", "unknown")]
+    ws.sort(key=lambda x: (x["entity_id"] != want, x["entity_id"] not in ("weather.home", "weather.forecast_home")))
+    if not ws:
+        return None
+    w = ws[0]
+    a = w.get("attributes") or {}
+    cond = str(w.get("state", "")).replace("partlycloudy", "partly cloudy").replace("clear-night", "clear").replace("-", " ")
+    t = a.get("temperature")
+    if t is None:
+        return f"It's {cond}." if cond else None
+    return f"{cond.capitalize()}, {round(float(t))} degrees."

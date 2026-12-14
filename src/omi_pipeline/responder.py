@@ -45,6 +45,7 @@ DIGGING = [
     "Hang on, digging.", "One sec, let me look.", "Give me a moment.", "Checking.",
     "Let me think about that.", "On it, one second.", "Hmm, let me see.", "Looking that up.",
 ]
+ACCEPTED = ["On it.", "On it, one sec.", "Got it, working on it.", "Yep, on it.", "Sure, give me a sec."]
 CONFIRM_LINES = [
     "That's an action, so I'll need you to confirm it in Telegram.",
     "I can't do that from voice. Check Telegram to confirm.",
@@ -118,7 +119,8 @@ class OpenClawAnswer:
                    f"sentences (no markdown) and device = \"{device}\". Use the tool, never curl or HTTP.\n") +
                 f"3. Your normal reply is sent to Damon in Telegram: put the full answer there.\n"
                 f"4. If he asked for something, do it: use your own tools, or hand it off to main Bob with "
-                f"sessions_send (sessionKey {MAIN_SESSION}) including his words, then say 'On it'. Never "
+                f"sessions_send (sessionKey {MAIN_SESSION}) including his words. A short 'On it' was already spoken for you, so "
+                f"don't repeat it: speak only the answer or a one-line result. Never "
                 f"answer 'main Bob can do that from Telegram'. Only messaging/emailing other people, spending, "
                 f"deleting/overwriting data and unlock/garage/alarm need his OK: end with 'APPROVAL NEEDED: <action>'.\n"
                 f"5. Home control: if the text above has a [Home control: ...] note, do that one Home "
@@ -449,11 +451,14 @@ def handle(device: str, wake: dict, be=None) -> dict:
     else:
         rec.update(kind="delegated")  # openclaw backend speaks via its omi__speak tool
         if not rec.get("ack"):
-            left = _f("OMI_ANSWER_ACK_S", "1.5") - (time.time() - t0)
+            # The agent accepted the request: say a short Bob-style "on it" right away (OMI_DELEGATED_ACK_S,
+            # default 0 s) instead of waiting out the old 1.5 s gap; the real answer follows via omi__speak.
+            # _say -> speak.enqueue drops it in silent mode.
+            left = _f("OMI_DELEGATED_ACK_S", "0") - (time.time() - t0)
             if left > 0:
                 time.sleep(left)
             if not speak.spoken_since(device, t0):
-                _say(device, random.choice(DIGGING), "voice-ack")
+                _say(device, random.choice(ACCEPTED), "voice-ack")
                 rec["ack"] = True
                 _stats["acks"] += 1
     _log(rec)

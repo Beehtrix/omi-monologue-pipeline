@@ -27,7 +27,7 @@ _OBJ = (r"(?:the|this|that|it|a|one|music|song|track|tune|spotify|playback|audio
         r"playlist|album|stuff|whatever|tunes|songs|for a sec|for a second|a sec|a second|real quick)")
 # Each command is the transport verb plus only filler/object words, nothing else -> tight match.
 _COMMANDS: list[tuple[str, re.Pattern]] = [
-    ("next", re.compile(r"^(?:skip|next|next (?:song|track|one)|skip ahead|skip forward)$")),
+    ("next", re.compile(r"^(?:skip|skipping|skip next|skip next (?:song|track|one)|next|next (?:song|track|one)|skip ahead|skip forward)$")),
     ("previous", re.compile(r"^(?:previous|prev|previous (?:song|track|one)|last (?:song|track)|go back"
                             r"|back(?: up)?|rewind|play (?:the )?previous|play (?:the )?last song)$")),
     ("pause", re.compile(r"^(?:pause|hold)$")),

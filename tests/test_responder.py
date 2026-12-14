@@ -173,7 +173,29 @@ def test_delegated_digging_when_silent():
     assert [i["source"] for i in _drain(dev)] == ["voice-ack"]
 
 
-def test_delegated_no_digging_when_agent_spoke():
+def test_delegated_acks_immediately_then_agent_answers():
+    dev = "oc-ack"
+    _drain(dev)
+    rec = responder.handle(dev, {"question": "plan my week", "chunk": "c", "detected_at": 2},
+                           Delegating(speak_after=0.3))
+    assert rec["kind"] == "delegated" and rec.get("ack")
+    time.sleep(0.6)
+    items = _drain(dev)
+    assert items[0]["source"] == "voice-ack" and items[0]["text"] in responder.ACCEPTED
+    assert [i["text"] for i in items[1:]] == ["Agent answer."]
+
+
+def test_delegated_ack_silent_mode_not_spoken(monkeypatch):
+    from omi_pipeline import mode
+    monkeypatch.setattr(mode, "speech_allowed", lambda *a, **k: False)
+    dev = "oc-silent"
+    _drain(dev)
+    responder.handle(dev, {"question": "plan my week", "chunk": "c", "detected_at": 2}, Delegating(speak_after=0.3))
+    assert not [i for i in _drain(dev) if i["source"] == "voice-ack"]
+
+
+def test_delegated_no_digging_when_agent_spoke(monkeypatch):
+    monkeypatch.setenv("OMI_DELEGATED_ACK_S", "1.5")  # opt back into the old wait-then-ack timing
     dev = "oc-fast"
     _drain(dev)
     rec = responder.handle(dev, {"question": "what's the weather", "chunk": "c", "detected_at": 2},

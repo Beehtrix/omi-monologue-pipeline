@@ -148,7 +148,7 @@ _NORMAL = (r"(?:normal|voice|talk(?:ing)?)(?: mode)?|back to normal|(?:you )?can
            r"(?:un ?mute|speak again|talk again|voice on)")
 _QUERY = re.compile(r"\b(?:what|which)(?:'s| is)? ?(?:mode|communication mode)\b|\bwhat mode are you\b"
                     r"|\bare you (?:in )?(?:silent|quiet|normal)(?: mode)?\b")
-_PREFIX = re.compile(r"^(?:/mode\b|(?:hey |hi |ok |okay )?bob\b[, ]*|please |switch (?:to )?|go to |set (?:mode )?(?:to )?)+")
+_PREFIX = re.compile(r"^(?:/mode\b|(?:hey |hi |ok |okay )?bob\b[, ]*|please |switch (?:to )?|go to |set (?:mode )?(?:to )?|go ahead and |i want(?:ed)? you to |i need you to |can you |could you )+")
 _WORDNUM = {"a": 1, "an": 1, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "ten": 10, "fifteen": 15,
             "twenty": 20, "thirty": 30, "forty five": 45, "half an": 0.5, "half a": 0.5}
 

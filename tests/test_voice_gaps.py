@@ -67,3 +67,46 @@ def test_async_save_writes_compact_state(tmp_path):
     w.flush()
     raw = (tmp_path / ".omi-state.json").read_text()
     assert "\n" not in raw and _j.loads(raw)["a.ogg"]["status"] == "transcribed"
+
+
+# ---- fix 3 (#98): agent turns from the logs that now take the fast path
+import pytest as _pt
+from omi_pipeline import haact as _ha, media as _me, mode as _mo, status as _st
+
+
+@_pt.mark.parametrize("q,exp", [
+    ("turn Turn off the duck hut light.", "duck hut light"),
+    ("go ahead and turn out the duck hot light.", "duck hot light"),
+])
+def test_fix3_ha_phrasings(q, exp):
+    assert _ha.classify(q) == {"action": "turn_off", "target": exp}
+
+
+@_pt.mark.parametrize("q", ["skip to the next track.", "skipping this track?"])
+def test_fix3_skip(q):
+    assert _me.classify(q) == {"cmd": "next"}
+
+
+def test_fix3_mode_wanted_you_to():
+    assert _mo.parse("I wanted you to turn off silent mode.")["mode"] == "normal"
+
+
+@_pt.mark.parametrize("q,kind", [("how's the TV?", "entity"), ("what time? sunset tonight.", "sun"),
+                                 ("when is sunrise", "sun"), ("what's the weather", "weather"),
+                                 ("what's the temperature outside", "weather"), ("how's the weather looking", "weather")])
+def test_fix3_status(q, kind):
+    assert _st.classify(q)["kind"] == kind
+
+
+@_pt.mark.parametrize("q", ["what is the temperature in the office", "how is my day going", "how's the project"])
+def test_fix3_status_negatives(q):
+    assert _st.classify(q) is None
+
+
+def test_fix3_sun_and_weather_answers():
+    st = [{"entity_id": "sun.sun", "state": "below_horizon", "attributes": {"next_setting": "2026-12-15T00:47:00+00:00",
+                                                                            "next_rising": "2026-12-15T15:44:00+00:00"}},
+          {"entity_id": "weather.forecast_home", "state": "partlycloudy", "attributes": {"temperature": 47.6}}]
+    assert _st.answer({"kind": "sun", "which": "sunset"}, st).startswith("Next sunset is at ")
+    assert _st.answer({"kind": "weather"}, st) == "Partly cloudy, 48 degrees."
+    assert _st.answer({"kind": "weather"}, st[:1]) is None

@@ -441,7 +441,12 @@ def _clean(text: str) -> str:
     t = re.sub(r"^\s*(hey|hi|ok|okay)?[\s,]*bob[\s,.!:]*", "", t)
     t = re.sub(r"[^\w\s%]", " ", t)
     t = re.sub(r"\b(please|can you|could you|would you|for me|now|thanks|thank you)\b", " ", t)
-    return re.sub(r"\s+", " ", t).strip()
+    t = re.sub(r"\s+", " ", t).strip()
+    # 'go ahead and turn ...' / 'i want(ed) you to turn ...' / ASR doubling 'turn turn off' / 'turn out the light'
+    t = re.sub(r"^(?:(?:go ahead and|i want(?:ed)? you to|i need you to|just) )+", "", t)
+    t = re.sub(r"^(turn|switch)(?: \1)+\b", r"\1", t)
+    t = re.sub(r"^turn out\b", "turn off", t)
+    return t
 
 
 def classify(text: str) -> dict | None:
