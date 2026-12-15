@@ -247,6 +247,15 @@ def transcribe_chunk(audio: Path, args) -> dict:
     meta.update(audio=str(audio), transcript=raw, received_at=round(received_at, 3))
     if is_turn:
         meta["turn"] = True  # phone heard the wake word: recent.find_wake trusts it without text
+        try:  # new phones: {"wake_ms": .., "preroll": bool}; old ones wrote "1"
+            tm = json.loads(turn_f.read_text() or "1")
+        except (OSError, ValueError):
+            tm = None
+        if isinstance(tm, dict):
+            if tm.get("wake_ms"):
+                meta["wake_ms"] = int(tm["wake_ms"])
+            if "preroll" in tm:
+                meta["preroll"] = bool(tm["preroll"])
     eou_f = audio.with_name(audio.name + ".eou")
     if eou_f.exists():
         meta["eou"] = True

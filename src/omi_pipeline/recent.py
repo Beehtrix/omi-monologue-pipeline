@@ -157,8 +157,11 @@ def load(archive: Path, since: float, until: float, device: str | None = None) -
                     "text": (d.get("transcript") or "").strip(), "transcribed_at": f.stat().st_mtime,
                     "music": d.get("music"), "wake_stitch": d.get("wake_stitch"),
                     "received_at": d.get("received_at"), "eou": bool(d.get("eou")), "turn": bool(d.get("turn")),
-                    "wake_stitch_pending": bool(d.get("wake_stitch_pending"))})
-    out.sort(key=lambda c: c["start"])
+                    "wake_stitch_pending": bool(d.get("wake_stitch_pending")),
+                    "wake_ms": d.get("wake_ms"), "preroll": d.get("preroll")})
+    # chunks can arrive out of order (the phone posts the command/eou chunk before the pre-roll):
+    # order by audio time, the pre-roll first on a tie (its start is never after the wake)
+    out.sort(key=lambda c: (c["start"], c.get("preroll") is not True))
     for c in out:
         c["wake"] = not c["music"] and not c.get("bob_playback") and has_wake(c["text"])
     phone_wake(out)
@@ -188,6 +191,10 @@ def phone_wake(chunks: list[dict]) -> None:
     for run in runs:
         if not any(x["wake"] for x in run):
             run[0]["wake"] = run[0]["phone_wake"] = True
+            if run[0].get("preroll") is False:
+                # new phone, pre-roll not here yet (posted after the command chunk): this chunk
+                # starts right after the wake word, so the whole text is the question
+                run[0]["phone_wake_start"] = True
 
 
 def near_empty(text: str) -> bool:
@@ -211,6 +218,8 @@ def find_wake(chunks: list[dict], pause: float | None = None) -> dict | None:
     ms_ = list(WAKE_RE.finditer(c["text"]))
     if ms_:
         m_start, m_end = ms_[-1].start(), ms_[-1].end()
+    elif c.get("phone_wake_start"):  # post-wake chunk arrived before its pre-roll
+        m_start = m_end = 0
     else:  # phone_wake: wake word at the end of the pre-roll chunk, not in its text
         m_start = m_end = len(c["text"])
     before = [x["text"] for x in chunks[:i] if x["text"] and not x.get("music") and not x.get("bob_playback")] + [c["text"][: m_start].strip()]
@@ -257,11 +266,16 @@ def find_wake(chunks: list[dict], pause: float | None = None) -> dict | None:
     cps = float(os.environ.get("OMI_WAKE_CPS", "12"))
     det = max(c["start"] + frac * (c["end"] - c["start"]), c["end"] - (len(c["text"]) - m_start) / cps)
     det = min(det, c["end"])
-    return {"detected_at": round(det, 2), "chunk": c["name"],
+    if c.get("phone_wake_start"):
+        det = c["start"]
+    out = {"detected_at": round(det, 2), "chunk": c["name"],
             "question": question, "question_complete": ended and bool(question),
             "question_end": prev_end, "unfinished": unfinished(question),
             "parts": [t for t in q if t], "stitched": stitched,  # per-chunk pieces, for the fast-intent prefix endpoint
             "context": " ".join(t for t in before if t).strip()}
+    if c.get("wake_ms"):
+        out["wake_ms"] = int(c["wake_ms"])  # stable turn key whichever chunk of the turn arrived first
+    return out
 
 
 def query(archive: Path, q: dict, now: float | None = None) -> dict:

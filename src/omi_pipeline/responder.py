@@ -484,6 +484,10 @@ def claim(key: str, now: float | None = None) -> bool:
 
 
 def _key(device: str, w: dict) -> str:
+    # phone wake turns: key on the phone wake time, so a pre-roll that arrives after the command
+    # chunk (it moves the wake chunk / detected_at) can't re-open or duplicate the finished turn
+    if w.get("wake_ms"):
+        return f"{device}:wake:{int(w['wake_ms'])}"
     return f"{device}:{w.get('chunk')}:{w.get('detected_at')}"
 
 

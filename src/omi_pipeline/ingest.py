@@ -79,13 +79,28 @@ def _turn(q: dict) -> bool:
     return bool(str(q.get("wake_ms") or "").strip())
 
 
+def _turn_meta(q: dict) -> dict:
+    """Sidecar payload for wake-turn chunks: the phone wake time and whether this is the pre-roll
+    (audio up to the wake word) or post-wake audio. The phone posts the command/eou chunk before the
+    pre-roll (omi-phone-bridge upload priority), so they can arrive out of order."""
+    out: dict = {}
+    try:
+        out["wake_ms"] = int(float(q.get("wake_ms") or 0))
+    except ValueError:
+        pass
+    pr = str(q.get("preroll") or "").lower()
+    if pr:
+        out["preroll"] = pr in ("1", "true", "yes")
+    return out
+
+
 def _eou(q: dict) -> bool:
     v = str(q.get("eou") or q.get("end_of_utterance") or "").lower()
     return v in ("1", "true", "yes")
 
 
 def store(intake: Path, data: bytes, ext: str, device: str, start: float, eou: bool = False,
-          turn: bool = False) -> Path:
+          turn: bool = False, turn_meta: dict | None = None) -> Path:
     intake.mkdir(parents=True, exist_ok=True)
     stamp = dt.datetime.fromtimestamp(start).strftime("%Y%m%d-%H%M%S")
     with _lock:
@@ -99,7 +114,7 @@ def store(intake: Path, data: bytes, ext: str, device: str, start: float, eou: b
     if eou:  # phone VAD: speech ended in this chunk (end_of_utterance); read by cli.transcribe_chunk
         final.with_name(final.name + ".eou").write_text("1")
     if turn or eou:  # wake-turn audio: watcher transcribes it ahead of ambient backlog (TURN_SUFFIX)
-        final.with_name(final.name + TURN_SUFFIX).write_text("1")
+        final.with_name(final.name + TURN_SUFFIX).write_text(json.dumps(turn_meta) if turn_meta else "1")
     part.rename(final)
     if turn or eou:
         from .watcher import note_turn
@@ -553,7 +568,7 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
                     ext = _safe(q.get("ext", "ogg"), "ogg").lower()
                     if ext not in SEGMENT_EXT:
                         return self._reply(415, {"error": f"ext {ext} not allowed"})
-                    f = store(intake, body, ext, device, start, _eou(q), _turn(q))
+                    f = store(intake, body, ext, device, start, _eou(q), _turn(q), _turn_meta(q))
                     frames = None
                 elif u.path == "/v1/frames":
                     codec = int(q.get("codec", O.CODEC_OPUS_FS320))
@@ -568,7 +583,7 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
                         return self._reply(400, {"error": f"unknown format {fmt}"})
                     if not fl:
                         return self._reply(400, {"error": "no frames"})
-                    f = store(intake, O.ogg_opus(fl), "ogg", device, start, _eou(q), _turn(q))
+                    f = store(intake, O.ogg_opus(fl), "ogg", device, start, _eou(q), _turn(q), _turn_meta(q))
                     frames = len(fl)
                 else:
                     return self._reply(404, {"error": "not found"})
