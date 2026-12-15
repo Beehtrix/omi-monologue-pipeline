@@ -506,6 +506,9 @@ def endpoint_reason(w: dict, chunks: list[dict], now: float) -> str | None:
     if w.get("endpoint_reason") != "fast_intent" and any(
             c.get("wake_stitch_pending") for c in chunks if c["end"] >= w["detected_at"]):
         return None  # stitched (boundary-safe) transcript still coming; fast_intent() is not gated
+    eou_at = _eou_arrived(w, chunks)
+    if eou_at is not None and now - eou_at >= _f("OMI_WAKE_EOU_MAX_WAIT_S", "1.5"):
+        return "eou"  # phone VAD ended the speech: messy/unfinished-looking text can't stall it
     if w.get("question_complete"):
         return w.get("endpoint_reason") or "silence"
     cap = _f("OMI_WAKE_MAX_S", "10")
@@ -529,6 +532,34 @@ def endpoint_reason(w: dict, chunks: list[dict], now: float) -> str | None:
         # no longer adds to the wait (a later chunk still in ASR is covered by _pending above)
         arrived = max(float(newest["received_at"]), newest["end"])
     return "silence" if now - arrived > endpoint_wait(shape_) else None
+
+
+def _eou_arrived(w: dict, chunks: list[dict]) -> float | None:
+    """When the phone's end_of_utterance chunk of this turn arrived (None if not yet)."""
+    ts = [max(float(c.get("received_at") or c["end"]), c["end"]) for c in chunks
+          if c.get("eou") and c["end"] >= w["detected_at"]]
+    return min(ts) if ts else None
+
+
+def endpoint_debug(w: dict, chunks: list[dict], now: float) -> dict:
+    """Turn telemetry (turns.endpoint_debug): the inputs endpoint_reason() decided on, so a slow
+    turn explains itself (stitch pending, eou seen when, question shape, newest chunk age)."""
+    cs = [c for c in chunks if c["end"] >= w["detected_at"]]
+    newest = max(cs, key=lambda c: c["end"], default=None)
+    eou_at = _eou_arrived(w, chunks)
+    d = {"reason": w.get("endpoint_reason"), "shape": question_shape(w),
+         "since_detect_s": round(now - w["detected_at"], 2),
+         "stitch_pending": any(c.get("wake_stitch_pending") for c in cs),
+         "eou_seen": eou_at is not None, "pending_asr": bool(w.get("_pending"))}
+    if eou_at is not None:
+        d["since_eou_s"] = round(now - eou_at, 2)
+    if newest is not None:
+        d["newest"] = newest.get("name")
+        d["since_newest_end_s"] = round(now - newest["end"], 2)
+        ws = newest.get("wake_stitch") or {}
+        if ws:
+            d["stitch"] = {k: ws[k] for k in ("from", "skip_s", "audio_s", "ms") if k in ws}
+    return d
 
 
 def question_shape(w: dict) -> str:
@@ -714,6 +745,8 @@ def check(archive: Path, device: str | None = None, now: float | None = None, be
                 w["media_cmd"] = fi["cmd"]
         else:
             w = {**w, "endpoint_reason": endpoint_reason(w, cs, now)}
+        if w.get("endpoint_reason"):
+            w = {**w, "endpoint_debug": endpoint_debug(w, cs, now)}
         mc = media.classify(w["question"]) if media.enabled() else None
         quick = bool(mc) or short_ack(w["question"])  # never a digging line for these
         if mc and not w.get("question_complete") and ack_due(w, cs, now):

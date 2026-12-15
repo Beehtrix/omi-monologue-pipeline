@@ -95,6 +95,39 @@ def _prior(archive: Path, device: str, since: float, before: float) -> list[dict
     return out
 
 
+def phone_chunk_name(name: str) -> dict | None:
+    """Phone chunk file name `<start_s>_<dur>_<seq>_<wake_ms>[...].lp16` -> {start, wake_ms,
+    prewake_s} (prewake_s = audio before the wake inside this chunk), or None for other names."""
+    parts = Path(name).name.split(".")[0].split("_")
+    try:
+        start, wake_ms = int(parts[0]), int(parts[3])
+    except (IndexError, ValueError):
+        return None
+    if wake_ms < start * 1000:
+        return None
+    return {"start": start, "wake_ms": wake_ms, "prewake_s": round(wake_ms / 1000 - start, 3)}
+
+
+def prewake_window() -> float:
+    """Seconds of audio kept before the phone wake time (OMI_WAKE_STITCH_PREWAKE_S, 1.75 s)."""
+    return max(0.0, _f("OMI_WAKE_STITCH_PREWAKE_S", "1.75"))
+
+
+def wake_skip(start: float, end: float, wake_ms: float | None) -> float | None:
+    """Seconds to drop from the head of a chunk [start, end] so at most prewake_window() of audio
+    before the phone wake time `wake_ms` is stitched; None when wake_ms isn't inside the chunk."""
+    if not wake_ms:
+        return None
+    off = wake_ms / 1000 - start
+    if off < -0.5 or (end > start and off > end - start + 0.5):
+        return None
+    return round(max(0.0, min(off, max(0.0, end - start)) - prewake_window()), 3)
+
+
+def _phone_wake(p: dict) -> bool:
+    return bool(p.get("wake_ms")) and wake_skip(p["start"], p.get("end", p["start"]), p["wake_ms"]) is not None
+
+
 def plan(archive: Path, name: str, meta: dict) -> list[tuple[str, Path | None, float, dict]] | None:
     """Chunks (name, audio, skip_s, meta) to stitch for new chunk `name`, wake chunk first, or None
     when `name` does not continue an open wake turn."""
@@ -110,18 +143,23 @@ def plan(archive: Path, name: str, meta: dict) -> list[tuple[str, Path | None, f
         p = prior[i]
         if p.get("music"):
             break
-        if not p.get("bob_playback") and recent.has_wake(p.get("transcript") or ""):
+        if not p.get("bob_playback") and (recent.has_wake(p.get("transcript") or "") or _phone_wake(p)):
             wi = i
             break
     if wi is None:
         return None
     w = prior[wi]
-    t = w.get("transcript") or ""
-    mt = list(recent.WAKE_RE.finditer(t))[-1]
-    cps = _f("OMI_WAKE_CPS", "12")
     dur = max(0.0, w.get("end", w["start"]) - w["start"])
-    det_off = max(mt.start() / max(1, len(t)) * dur, dur - (len(t) - mt.start()) / cps)
-    skip = max(0.0, min(det_off, dur) - _f("OMI_WAKE_STITCH_LEAD_S", "1.5"))
+    # long pre-roll chunks (21 s, mostly chatter before the wake, 2026-12-15 14:27 'Next Track')
+    # were stitched whole: whisper kept the chatter and the turn endpointed ~22 s late. The phone
+    # wake time is exact, so trim to prewake_window() before it; the text estimate is the fallback.
+    skip = wake_skip(w["start"], w.get("end", w["start"]), w.get("wake_ms"))
+    if skip is None:
+        t = w.get("transcript") or ""
+        mt = list(recent.WAKE_RE.finditer(t))[-1]
+        cps = _f("OMI_WAKE_CPS", "12")
+        det_off = max(mt.start() / max(1, len(t)) * dur, dur - (len(t) - mt.start()) / cps)
+        skip = max(0.0, min(det_off, dur) - _f("OMI_WAKE_STITCH_LEAD_S", "1.5"))
     if meta.get("end", meta["start"]) - (w["start"] + skip) > cap:
         return None  # past wake_max: the turn is over
     seq = [(w["name"], _audio(archive, w["name"], w), skip, w)]
@@ -157,6 +195,7 @@ def stitch(archive: Path, audio: Path, meta: dict, transcribe: Callable[[Path], 
             write_wav(wav, buf)
             text = (transcribe(wav) or "").strip()
         return {"from": seq[0][0], "text": text, "chunks": [n for n, *_ in seq],
+                "skip_s": seq[0][2],
                 "audio_s": round(len(buf) / 2 / RATE, 2), "ms": int((time.time() - t0) * 1000)}
     except Exception as e:  # never break the chunk transcript
         print(f"[omi] wake stitch failed for {audio.name}: {e}", file=sys.stderr)

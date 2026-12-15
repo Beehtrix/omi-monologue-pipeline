@@ -598,7 +598,7 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
                 except ValueError:
                     return None
             turns.chunk(f.stem, device=device, chunk_recv=time.time(), chunk_sent=_ms("sent_ms"),
-                        wake_phone=_ms("wake_ms"))
+                        wake_phone=_ms("wake_ms"), eou=_eou(q))
             log(f"stored {f.name} ({len(body)} B, frames={frames}) from {device}")
             self._reply(201, {"file": f.name, "frames": frames, "bytes": len(body)})
 

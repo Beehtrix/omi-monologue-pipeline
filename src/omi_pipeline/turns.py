@@ -114,16 +114,30 @@ def start(device: str, wake: dict, t0: float) -> dict:
         t_from = wc.get("chunk_recv", t0 - 60)
         mine = sorted((c for c in _chunks.values() if c.get("device") == device
                        and t_from <= c.get("chunk_recv", 0) <= t0), key=lambda c: c.get("chunk_recv", 0))
+        wk = (wake.get("wake_ms") or 0) / 1000 or wc.get("wake_phone")
+        if wk:  # phone turn: drop chunks of the NEXT wake (2026-12-15 14:27: its pre-roll set chunk_sent)
+            mine = [c for c in mine if not c.get("wake_phone") or abs(c["wake_phone"] - wk) <= 1.0]
         spoken = [c for c in mine if c.get("chars", 1) > 0] or mine or [wc]
         last = spoken[-1]
+        eous = [c for c in mine if c.get("eou") and c.get("chunk_sent")]
         tr = {"turn_id": uuid.uuid4().hex[:16], "device": device, "chunk": wake.get("chunk"),
               "transcript": wake.get("question"), "chunks": len(mine), "errors": [], "_t": {"endpoint": t0},
               "timers": {k.removeprefix("OMI_").lower(): float(os.environ.get(k, d)) for k, d in TIMER_ENV}}
         for k in ("chunk_sent", "chunk_recv", "asr_start", "asr_end"):
             if k in last:
                 tr["_t"][k] = last[k]
-        if last.get("chunk_sent"):
+        dbg = {**(wake.get("endpoint_debug") or {}), "chunks": len(mine)}
+        if eous:  # phone VAD end_of_utterance chunk: the speech end, not when a long chunk arrived
+            tr["_t"]["speech_end_est"] = eous[-1]["chunk_sent"]
+            dbg["speech_end_src"] = "eou_chunk"
+        elif last.get("chunk_sent"):
             tr["_t"]["speech_end_est"] = last["chunk_sent"]
+            dbg["speech_end_src"] = "last_chunk"
+        if wk and tr["_t"].get("speech_end_est"):
+            dbg["speech_end_after_wake_s"] = round(tr["_t"]["speech_end_est"] - wk, 2)
+        ws = wake.get("wake_stitch") or {}
+        if ws:
+            dbg["stitch"] = {k: ws[k] for k in ("from", "skip_s", "audio_s", "ms") if k in ws}
         wakes = [c["wake_phone"] for c in mine + [wc] if c.get("wake_phone")]
         if wakes:
             tr["_t"]["wake_phone"] = min(wakes)
@@ -131,6 +145,8 @@ def start(device: str, wake: dict, t0: float) -> dict:
             tr["ledger"] = wake["ledger"]
         if wake.get("endpoint_reason"):
             tr["endpoint_reason"] = wake["endpoint_reason"]  # fast_intent / silence / max
+            dbg.setdefault("reason", wake["endpoint_reason"])
+        tr["endpoint_debug"] = dbg  # why the endpoint fired when it did (slow turns self-explain)
         fu = wake.get("followup")
         if fu:
             tr["parent_turn_id"] = fu.get("parent_turn_id")
