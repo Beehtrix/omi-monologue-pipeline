@@ -36,6 +36,44 @@ def test_history_dedupes_and_prunes(tmp_path, monkeypatch):
     assert L.history() == []
 
 
+def test_save_uses_unique_tmp_for_concurrent_writers(tmp_path, monkeypatch):
+    """A fixed nowplaying.tmp name let two writers race: the second os.replace()
+    saw FileNotFoundError after the first moved the shared tmp away (#80)."""
+    import os
+    import threading
+    L.configure(tmp_path)
+    L._save([])
+    real_replace = os.replace
+    barrier = threading.Barrier(2)
+
+    def rendezvous(src, dst):
+        try:
+            barrier.wait(timeout=5)
+        except threading.BrokenBarrierError:
+            pass
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", rendezvous)
+    errors = []
+
+    def writer(i):
+        try:
+            L._save([{"player": "media_player.k", "title": f"t{i}", "artist": "a",
+                      "start": T0, "last_seen": T0}])
+        except OSError as e:
+            errors.append(f"{type(e).__name__}: {e}")
+
+    threads = [threading.Thread(target=writer, args=(i,)) for i in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    monkeypatch.undo()
+    assert errors == []
+    h = L.history()
+    assert len(h) == 1 and h[0]["title"] in ("t0", "t1")
+
+
 def test_whisper_garbled_lyrics_match_and_cache(tmp_path, monkeypatch):
     calls = setup(tmp_path, monkeypatch)
     metrics.reset() if hasattr(metrics, "reset") else None

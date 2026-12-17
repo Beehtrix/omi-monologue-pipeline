@@ -30,6 +30,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 import threading
 import time
 import unicodedata
@@ -88,9 +89,22 @@ def history() -> list[dict]:
 
 def _save(hist: list[dict]) -> None:
     p = _hist_path()
-    tmp = p.with_suffix(".tmp")
-    tmp.write_text("".join(json.dumps(h) + "\n" for h in hist))
-    tmp.replace(p)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    # Unique temp name per write (issue #80): a fixed nowplaying.tmp let two writers
+    # race, and the loser's os.replace() raised FileNotFoundError.
+    fd, tmp = tempfile.mkstemp(prefix=f".{p.name}.", suffix=".tmp", dir=p.parent)
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write("".join(json.dumps(h) + "\n" for h in hist))
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, p)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def record(states: list[dict], now: float | None = None) -> int:
